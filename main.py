@@ -19,6 +19,31 @@ from services.coaching.voice_pipeline import VoicePipeline, autoplay_audio
 
 load_dotenv()
 
+
+def _get_rtc_configuration():
+    # Mirror Streamlit secrets into env so streamlit-webrtc can detect HF_TOKEN / TWILIO_* automatically.
+    try:
+        if hasattr(st, "secrets"):
+            for env_key in ("HF_TOKEN", "TWILIO_ACCOUNT_SID", "TWILIO_AUTH_TOKEN", "TURN_URL", "TURN_USERNAME", "TURN_CREDENTIAL"):
+                if env_key in st.secrets and env_key not in os.environ:
+                    os.environ[env_key] = str(st.secrets[env_key])
+    except Exception:
+        pass
+
+    turn_url = os.environ.get("TURN_URL", "").strip()
+    if turn_url:
+        ice_servers = [{"urls": ["stun:stun.l.google.com:19302"]}]
+        turn_entry = {"urls": [turn_url]}
+        if os.environ.get("TURN_USERNAME"):
+            turn_entry["username"] = os.environ["TURN_USERNAME"]
+        if os.environ.get("TURN_CREDENTIAL"):
+            turn_entry["credential"] = os.environ["TURN_CREDENTIAL"]
+        ice_servers.append(turn_entry)
+        return {"iceServers": ice_servers}
+
+    # Returning None lets streamlit-webrtc use get_available_ice_servers() (HF_TOKEN / TWILIO_* / Google STUN).
+    return None
+
 def main():
     st.set_page_config(
         page_icon="🏋️‍♀️",
@@ -221,15 +246,13 @@ def main():
             key="exercise-analysis",
             mode=WebRtcMode.SENDRECV,
             video_processor_factory=VideoProcessorClass,
-            rtc_configuration={"iceServers": [{"urls": ["stun:stun.l.google.com:19302"]}]},
+            rtc_configuration=_get_rtc_configuration(),
             media_stream_constraints={
-                "video": True,
-                "audio": False
+                "video": {"width": {"ideal": 640}, "height": {"ideal": 480}},
+                "audio": False,
             },
             async_processing=True
         )
-
-        inject_webrtc_styles()
 
         sync_metrics_update(context)
 
@@ -242,6 +265,8 @@ def main():
         if context.state.playing:
             time.sleep(0.25)
             st.rerun()
+        else:
+            inject_webrtc_styles()
 
     st.divider()
 
