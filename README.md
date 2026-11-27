@@ -18,7 +18,7 @@ Built by **Vishesh Gaur**.
   - Shoulder Press
   - Lunges
 - **Live form correction** — detects issues like poor depth, back arching, hip sagging, elbow drifting, and torso swinging
-- **AI voice coaching** powered by Groq (Llama 3.3 70B) + Google Text-to-Speech, giving short, natural spoken feedback during your set
+- **AI voice coaching** powered by Groq (GPT-OSS / Qwen) + Google Text-to-Speech, giving short, natural spoken feedback during your set
 - **Workout tracking** — sets, reps, and progress saved per user in a local SQLite database
 - **Workout history dashboard** with daily aggregated stats
 - **Simple username-based login** — no signup required
@@ -33,7 +33,7 @@ Built by **Vishesh Gaur**.
 | Live Video         | streamlit-webrtc                      |
 | Pose Detection     | MediaPipe (Pose Landmarker)           |
 | Image Processing   | OpenCV                                |
-| AI Coaching (LLM)  | Groq API (Llama 3.3 70B Versatile)    |
+| AI Coaching (LLM)  | Groq API                              |
 | Text-to-Speech     | gTTS (Google Text-to-Speech)          |
 | Database           | SQLite                                |
 

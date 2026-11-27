@@ -24,7 +24,39 @@ class BaseExercise(ABC):
                 
     def get_point(self, landmarks, idx):
         p = landmarks[idx]
-        return(p.x, p.y)
+        return (p.x, p.y)
+
+    def is_visible(self, landmarks, *indices, min_visibility=0.5):
+        return all(landmarks[idx].visibility >= min_visibility for idx in indices)
+
+    def torso_lean_angle(self, landmarks, shoulder_idx, hip_idx):
+        """Return torso angle in degrees from vertical (0 = upright, 90 = horizontal)."""
+        dx = landmarks[shoulder_idx].x - landmarks[hip_idx].x
+        dy = landmarks[shoulder_idx].y - landmarks[hip_idx].y
+        if dy == 0:
+            return 90.0 if dx != 0 else 0.0
+        return math.degrees(math.atan2(abs(dx), abs(dy)))
+
+    def select_side(self, landmarks, left_indices, right_indices, preferred_side=None, min_visibility=0.5):
+        """Pick 'left' or 'right' prioritizing fully-visible sides and avoiding mid-rep jitter."""
+        left_ok = self.is_visible(landmarks, *left_indices, min_visibility=min_visibility)
+        right_ok = self.is_visible(landmarks, *right_indices, min_visibility=min_visibility)
+
+        if left_ok and right_ok:
+            if preferred_side in ("left", "right"):
+                return preferred_side, True
+            left_avg = sum(landmarks[i].visibility for i in left_indices) / len(left_indices)
+            right_avg = sum(landmarks[i].visibility for i in right_indices) / len(right_indices)
+            return ("left" if left_avg >= right_avg else "right"), True
+
+        if left_ok:
+            return "left", True
+        if right_ok:
+            return "right", True
+
+        left_avg = sum(landmarks[i].visibility for i in left_indices) / len(left_indices)
+        right_avg = sum(landmarks[i].visibility for i in right_indices) / len(right_indices)
+        return ("left" if left_avg >= right_avg else "right"), False
         
     @abstractmethod
     def process(self, landmarks):

@@ -5,7 +5,7 @@ import time
 import pandas as pd
 from services.auth.login_wall import render_login_wall
 from services.state.session_defaults import initial_session_defaults
-from services.config.workout_config import EXERCISE_OPTIONS
+from services.config.workout_config import EXERCISE_OPTIONS, METRICS_FIELDS
 from services.ui.style_loader import load_css, inject_local_font, inject_webrtc_styles
 from services.persistence.exercise_repository import init_db
 from streamlit_webrtc import webrtc_streamer, WebRtcMode
@@ -29,6 +29,7 @@ def main():
 
     load_css(os.path.join(os.getcwd(), "static", "style.css"))
     inject_local_font(os.path.join(os.getcwd(), "static", "AdobeClean.otf"), "AdobeClean")
+    st.markdown("<style>[data-testid='stAudio'] {display: none;}</style>", unsafe_allow_html=True)
 
     init_db()
 
@@ -66,9 +67,9 @@ def main():
         if not workout_started:
             plan_exercise = st.selectbox("Exercise", options=EXERCISE_OPTIONS, key="plan_exercise")
 
-            plan_sets = st.number_input("Sets", min_value=0, max_value=50, key="plan_sets", step=1)
+            plan_sets = st.number_input("Sets", min_value=1, max_value=50, key="plan_sets", step=1)
 
-            plan_reps = st.number_input("Reps per Set", min_value=0, max_value=50, key="plan_reps", step=1)
+            plan_reps = st.number_input("Reps per Set", min_value=1, max_value=50, key="plan_reps", step=1)
 
             st.markdown("")
 
@@ -79,9 +80,17 @@ def main():
                 st.session_state.target_sets = int(plan_sets)
                 st.session_state.reps_per_set = int(plan_reps)
                 st.session_state.reps = 0
+                st.session_state.sets_completed = 0
+                st.session_state.current_set_reps = 0
+                st.session_state.workout_completed = False
                 st.session_state.workout_started = True
                 st.session_state.set_cycle_started_at = time.time()
                 st.session_state.last_saved_sets_completed = 0
+                st.session_state.audio_to_play = None
+                st.session_state.coach_feedback = ""
+
+                for field_key, default_val in METRICS_FIELDS.get(plan_exercise, {}).items():
+                    st.session_state[field_key] = default_val
 
                 if st.session_state.voice_pipeline:
                     result = st.session_state.voice_pipeline.process_event(
@@ -177,14 +186,16 @@ def main():
         unsafe_allow_html=True
     )
  
-    if st.session_state.get("audio_to_play"):
-        autoplay_audio(st.session_state.audio_to_play)
-
-    if st.session_state.get("coach_feedback"):
-        st.markdown("")
-        st.success(f"🤖 **Coach:** {st.session_state.coach_feedback}")
+    audio_slot = st.empty()
+    feedback_slot = st.empty()
 
     if not workout_started:
+        if st.session_state.get("audio_to_play"):
+            autoplay_audio(st.session_state.audio_to_play, container=audio_slot)
+
+        if st.session_state.get("coach_feedback"):
+            feedback_slot.success(f"🤖 **Coach:** {st.session_state.coach_feedback}")
+
         st.markdown(
             """
             <div style="
@@ -218,13 +229,19 @@ def main():
             async_processing=True
         )
 
+        inject_webrtc_styles()
+
         sync_metrics_update(context)
+
+        if st.session_state.get("audio_to_play"):
+            autoplay_audio(st.session_state.audio_to_play, container=audio_slot)
+
+        if st.session_state.get("coach_feedback"):
+            feedback_slot.success(f"🤖 **Coach:** {st.session_state.coach_feedback}")
 
         if context.state.playing:
             time.sleep(0.25)
             st.rerun()
-
-        inject_webrtc_styles()
 
     st.divider()
 

@@ -17,65 +17,94 @@ class SquatDetector(BaseExercise):
 
     def __init__(self):
         super().__init__()
+        self._active_side = None
+        self._min_knee_angle = None
+        self._reached_depth = False
 
     def reset(self):
         self.reps = 0
         self.stage = None
+        self._active_side = None
+        self._min_knee_angle = None
+        self._reached_depth = False
 
     def process(self, landmarks):
-        left_knee_angle = self.calculate_angle(
-            self.get_point(landmarks, self.LEFT_HIP),
-            self.get_point(landmarks, self.LEFT_KNEE),
-            self.get_point(landmarks, self.LEFT_ANKLE)
+        side, key_landmark_visible = self.select_side(
+            landmarks,
+            (self.LEFT_HIP, self.LEFT_KNEE, self.LEFT_ANKLE),
+            (self.RIGHT_HIP, self.RIGHT_KNEE, self.RIGHT_ANKLE),
+            preferred_side=self._active_side,
+            min_visibility=self.MIN_VISIBILITY,
         )
+        self._active_side = side
 
-        right_knee_angle = self.calculate_angle(
-            self.get_point(landmarks, self.RIGHT_HIP),
-            self.get_point(landmarks, self.RIGHT_KNEE),
-            self.get_point(landmarks, self.RIGHT_ANKLE)
-        )
-
-        left_vis = landmarks[self.LEFT_KNEE].visibility
-        right_vis = landmarks[self.RIGHT_KNEE].visibility
-
-        if left_vis >= right_vis:
-            knee_angle = left_knee_angle
-            hip_idx, knee_idx, ankle_idx, shoulder_idx = self.LEFT_HIP, self.LEFT_KNEE, self.LEFT_ANKLE, self.LEFT_SHOULDER
+        if side == "left":
+            hip_idx, knee_idx, ankle_idx, shoulder_idx = (
+                self.LEFT_HIP, self.LEFT_KNEE, self.LEFT_ANKLE, self.LEFT_SHOULDER
+            )
         else:
-            knee_angle = right_knee_angle
-            hip_idx, knee_idx, ankle_idx, shoulder_idx = self.RIGHT_HIP, self.RIGHT_KNEE, self.RIGHT_ANKLE, self.RIGHT_SHOULDER
+            hip_idx, knee_idx, ankle_idx, shoulder_idx = (
+                self.RIGHT_HIP, self.RIGHT_KNEE, self.RIGHT_ANKLE, self.RIGHT_SHOULDER
+            )
 
-        back_angle = self.calculate_angle(
-            self.get_point(landmarks, shoulder_idx),
+        knee_angle = self.calculate_angle(
             self.get_point(landmarks, hip_idx),
-            self.get_point(landmarks, knee_idx)
+            self.get_point(landmarks, knee_idx),
+            self.get_point(landmarks, ankle_idx),
         )
 
-        key_landmark_visible = landmarks[hip_idx].visibility >= self.MIN_VISIBILITY and landmarks[knee_idx].visibility >= self.MIN_VISIBILITY and landmarks[ankle_idx].visibility >= self.MIN_VISIBILITY
+        if self.is_visible(landmarks, shoulder_idx, hip_idx, min_visibility=self.MIN_VISIBILITY):
+            back_angle = 180.0 - self.torso_lean_angle(landmarks, shoulder_idx, hip_idx)
+        else:
+            back_angle = 0.0
 
         if key_landmark_visible:
             if self.stage is None:
                 if knee_angle < self.DOWN_THRESHOLD:
                     self.stage = "down"
+                    self._reached_depth = True
+                    self._min_knee_angle = knee_angle
                 elif knee_angle > self.UP_THRESHOLD:
                     self.stage = "up"
-            
-            elif self.stage == "down":
-                if knee_angle > self.UP_THRESHOLD:
-                    self.stage = "up"
-            
+                    self._reached_depth = False
+                    self._min_knee_angle = None
+
             elif self.stage == "up":
+                if knee_angle < self.UP_THRESHOLD:
+                    if self._min_knee_angle is None or knee_angle < self._min_knee_angle:
+                        self._min_knee_angle = knee_angle
+                else:
+                    self._min_knee_angle = None
+                    self._reached_depth = False
+
                 if knee_angle < self.DOWN_THRESHOLD:
                     self.stage = "down"
+                    self._reached_depth = True
+
+            elif self.stage == "down":
+                if self._min_knee_angle is None or knee_angle < self._min_knee_angle:
+                    self._min_knee_angle = knee_angle
+                if knee_angle > self.UP_THRESHOLD:
+                    self.stage = "up"
                     self.reps += 1
+                    self._reached_depth = False
+                    self._min_knee_angle = None
                     print(f"✅ REP: {self.reps} | ANGLE: {knee_angle:.1f}°")
 
-        if self.stage == "down":
-            depth_status = "GOOD DEPTH" if knee_angle <= self.DOWN_THRESHOLD else "TOO HIGH"
-        elif self.stage == "up":
-            depth_status = "STANDING"
-        else:
+        if not key_landmark_visible:
             depth_status = "N/A"
+        elif knee_angle >= self.UP_THRESHOLD:
+            depth_status = "STANDING"
+        elif self._reached_depth or knee_angle <= self.DOWN_THRESHOLD:
+            depth_status = "GOOD DEPTH"
+        elif (
+            self._min_knee_angle is not None
+            and self._min_knee_angle < self.UP_THRESHOLD - 15
+            and knee_angle > self._min_knee_angle + 6
+        ):
+            depth_status = "TOO HIGH"
+        else:
+            depth_status = "SQUATTING"
 
         return {
             "reps": self.reps,

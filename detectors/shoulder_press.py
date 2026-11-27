@@ -19,80 +19,81 @@ class ShoulderPressDetector(BaseExercise):
 
     def __init__(self):
         super().__init__()
-        self.last_angle = 0
+        self._active_side = None
 
     def reset(self) -> None:
         self.reps = 0
         self.stage = None
-        self.last_angle = 0
+        self._active_side = None
 
     def process(self, landmarks) -> dict:
-        left_vis = landmarks[self.LEFT_ELBOW].visibility
-        right_vis = landmarks[self.RIGHT_ELBOW].visibility
+        side, key_landmarks_visible = self.select_side(
+            landmarks,
+            (self.LEFT_SHOULDER, self.LEFT_ELBOW, self.LEFT_WRIST),
+            (self.RIGHT_SHOULDER, self.RIGHT_ELBOW, self.RIGHT_WRIST),
+            preferred_side=self._active_side,
+            min_visibility=self.MIN_VISIBILITY,
+        )
+        self._active_side = side
 
-        if left_vis >= right_vis:
+        if side == "left":
             shoulder_idx = self.LEFT_SHOULDER
             elbow_idx = self.LEFT_ELBOW
             wrist_idx = self.LEFT_WRIST
             hip_idx = self.LEFT_HIP
-            knee_idx = self.LEFT_KNEE
         else:
             shoulder_idx = self.RIGHT_SHOULDER
             elbow_idx = self.RIGHT_ELBOW
             wrist_idx = self.RIGHT_WRIST
             hip_idx = self.RIGHT_HIP
-            knee_idx = self.RIGHT_KNEE
 
         elbow_angle = self.calculate_angle(
             self.get_point(landmarks, shoulder_idx),
             self.get_point(landmarks, elbow_idx),
-            self.get_point(landmarks, wrist_idx)
+            self.get_point(landmarks, wrist_idx),
         )
-
-        key_landmarks_visible = landmarks[shoulder_idx].visibility > self.MIN_VISIBILITY \
-            and landmarks[elbow_idx].visibility > self.MIN_VISIBILITY \
-            and landmarks[wrist_idx].visibility > self.MIN_VISIBILITY
+        is_overhead = landmarks[wrist_idx].y < landmarks[shoulder_idx].y
 
         if key_landmarks_visible:
             if self.stage is None:
                 if elbow_angle < self.DOWN_THRESHOLD:
                     self.stage = "down"
-                elif elbow_angle > self.UP_THRESHOLD:
+                elif elbow_angle > self.UP_THRESHOLD and is_overhead:
                     self.stage = "up"
-            
+
             elif self.stage == "down":
-                if elbow_angle > self.UP_THRESHOLD:
+                if elbow_angle > self.UP_THRESHOLD and is_overhead:
                     self.stage = "up"
-            
+
             elif self.stage == "up":
                 if elbow_angle < self.DOWN_THRESHOLD:
                     self.stage = "down"
                     self.reps += 1
                     print(f"✅ REP: {self.reps} | ANGLE: {elbow_angle:.1f}°")
 
-        if elbow_angle >= self.UP_THRESHOLD:
+        if not key_landmarks_visible:
+            extension_status = "N/A"
+        elif not is_overhead and elbow_angle >= self.DOWN_THRESHOLD:
+            extension_status = "START POSITION"
+        elif elbow_angle >= self.UP_THRESHOLD and is_overhead:
             extension_status = "FULL EXTENSION"
-        elif elbow_angle >= 125:
+        elif elbow_angle >= 125 and is_overhead:
             extension_status = "NEARLY EXTENDED"
         elif elbow_angle >= self.DOWN_THRESHOLD:
             extension_status = "PRESSING"
         else:
             extension_status = "START POSITION"
 
-        back_angle = self.calculate_angle(
-            self.get_point(landmarks, shoulder_idx),
-            self.get_point(landmarks, hip_idx),
-            self.get_point(landmarks, knee_idx)
-        )
-
-        if back_angle >= 160:
-            back_arch_status = "Neutral"
-        elif back_angle >= 140:
-            back_arch_status = "Slight Arch"
+        if self.is_visible(landmarks, shoulder_idx, hip_idx, min_visibility=self.MIN_VISIBILITY):
+            back_angle = 180.0 - self.torso_lean_angle(landmarks, shoulder_idx, hip_idx)
+            if back_angle >= 160:
+                back_arch_status = "Neutral"
+            elif back_angle >= 140:
+                back_arch_status = "Slight Arch"
+            else:
+                back_arch_status = "Excessive Arch"
         else:
-            back_arch_status = "Excessive Arch"
-
-        self.last_angle = elbow_angle
+            back_arch_status = "N/A"
 
         return {
             "reps": self.reps,

@@ -15,11 +15,11 @@ class VoicePipeline:
         if exercise == "Squats":
             depth = metrics.get("depth_status", "")
             back_angle = metrics.get("back_angle", 180)
-            
+
             if depth == "TOO HIGH":
                 return "The user's squat is not deep enough — knees are not bending sufficiently."
 
-            if isinstance(back_angle, (int, float)) and back_angle < 130:
+            if depth != "N/A" and isinstance(back_angle, (int, float)) and 0 < back_angle < 130:
                 return "The user is leaning too far forward during the squat."
 
         elif exercise == "Push-ups":
@@ -85,10 +85,9 @@ class VoicePipeline:
         return voice, text
     
 
-def autoplay_audio(audio_bytes):
+def autoplay_audio(audio_bytes, container=None):
     if not audio_bytes:
         return
-    
-    st.markdown("<style>[data-testid='stAudio'] {display: none;}</style>", unsafe_allow_html=True)
-    
-    st.audio(audio_bytes, format="audio/mp3", autoplay=True)
+
+    target = container if container is not None else st
+    target.audio(audio_bytes, format="audio/mp3", autoplay=True)

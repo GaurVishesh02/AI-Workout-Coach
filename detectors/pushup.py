@@ -19,16 +19,24 @@ class PushUpDetector(BaseExercise):
 
     def __init__(self):
         super().__init__()
+        self._active_side = None
 
     def reset(self) -> None:
         self.reps = 0
         self.stage = None
+        self._active_side = None
 
     def process(self, landmarks) -> dict:
-        left_vis = landmarks[self.LEFT_ELBOW].visibility
-        right_vis = landmarks[self.RIGHT_ELBOW].visibility
+        side, key_landmarks_visible = self.select_side(
+            landmarks,
+            (self.LEFT_SHOULDER, self.LEFT_ELBOW, self.LEFT_WRIST, self.LEFT_HIP),
+            (self.RIGHT_SHOULDER, self.RIGHT_ELBOW, self.RIGHT_WRIST, self.RIGHT_HIP),
+            preferred_side=self._active_side,
+            min_visibility=self.MIN_VISIBILITY,
+        )
+        self._active_side = side
 
-        if left_vis >= right_vis:
+        if side == "left":
             shoulder_idx = self.LEFT_SHOULDER
             elbow_idx = self.LEFT_ELBOW
             wrist_idx = self.LEFT_WRIST
@@ -47,51 +55,51 @@ class PushUpDetector(BaseExercise):
             self.get_point(landmarks, wrist_idx),
         )
 
-        body_angle = self.calculate_angle(
-            self.get_point(landmarks, shoulder_idx),
-            self.get_point(landmarks, hip_idx),
-            self.get_point(landmarks, ankle_idx),
-        )
-
-        shoulder_y = landmarks[shoulder_idx].y
-        ankle_y = landmarks[ankle_idx].y
-        hip_y = landmarks[hip_idx].y
-
-        expected_hip_y = (shoulder_y + ankle_y) / 2
-        hip_deviation = hip_y - expected_hip_y
-
-        key_landmarks_visible = landmarks[shoulder_idx].visibility > self.MIN_VISIBILITY and landmarks[elbow_idx].visibility > self.MIN_VISIBILITY and landmarks[wrist_idx].visibility > self.MIN_VISIBILITY and landmarks[hip_idx].visibility > self.MIN_VISIBILITY
-        
         if key_landmarks_visible:
             if self.stage is None:
                 if elbow_angle < self.DOWN_THRESHOLD:
                     self.stage = "down"
                 elif elbow_angle > self.UP_THRESHOLD:
                     self.stage = "up"
-            
-            elif self.stage == "down":
-                if elbow_angle > self.UP_THRESHOLD:
-                    self.stage = "up"
-            
+
             elif self.stage == "up":
                 if elbow_angle < self.DOWN_THRESHOLD:
                     self.stage = "down"
+
+            elif self.stage == "down":
+                if elbow_angle > self.UP_THRESHOLD:
+                    self.stage = "up"
                     self.reps += 1
                     print(f"✅ REP: {self.reps} | ANGLE: {elbow_angle:.1f}°")
 
-        if body_angle > 160:
-            body_alignment = "Straight"
-        elif body_angle > 140:
-            body_alignment = "Slight Bend"
-        else:
-            body_alignment = "Poor Form"
+        body_visible = key_landmarks_visible and self.is_visible(
+            landmarks, ankle_idx, min_visibility=self.MIN_VISIBILITY
+        )
 
-        if abs(hip_deviation) <= 0.08:
-            hip_status = "LEVEL"
-        elif hip_deviation > 0.08:
-            hip_status = "SAGGING"
+        if not body_visible:
+            body_alignment = "N/A"
+            hip_status = "N/A"
         else:
-            hip_status = "PIKED UP"
+            shoulder = self.get_point(landmarks, shoulder_idx)
+            hip = self.get_point(landmarks, hip_idx)
+            ankle = self.get_point(landmarks, ankle_idx)
+
+            body_angle = self.calculate_angle(shoulder, hip, ankle)
+
+            if body_angle > 160:
+                body_alignment = "Straight"
+                hip_status = "LEVEL"
+            else:
+                body_alignment = "Slight Bend" if body_angle > 140 else "Poor Form"
+                dx = ankle[0] - shoulder[0]
+                dy = ankle[1] - shoulder[1]
+                denom = dx * dx + dy * dy
+                if denom > 0:
+                    t = max(0.0, min(1.0, ((hip[0] - shoulder[0]) * dx + (hip[1] - shoulder[1]) * dy) / denom))
+                    expected_hip_y = shoulder[1] + t * dy
+                else:
+                    expected_hip_y = (shoulder[1] + ankle[1]) / 2
+                hip_status = "SAGGING" if hip[1] > expected_hip_y else "PIKED UP"
 
         return {
             "reps": self.reps,

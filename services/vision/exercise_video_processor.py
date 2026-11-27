@@ -1,6 +1,7 @@
 import os
 import cv2
 import av
+import logging
 import numpy as np
 import mediapipe as mp
 import threading
@@ -55,7 +56,12 @@ class VideoProcessorClass(VideoProcessorBase):
         
     def set_exercise(self, exercise_type):
         with self._lock:
-            self._exercise_type = exercise_type
+            if self._exercise_type != exercise_type:
+                self._exercise_type = exercise_type
+                self._latest_metrics = None
+                detector = self._detectors.get(exercise_type)
+                if detector:
+                    detector.reset()
 
     def get_exercise(self):
         with self._lock:
@@ -189,44 +195,45 @@ class VideoProcessorClass(VideoProcessorBase):
         )
 
     def recv(self, frame):
-        image = np.asarray(
+        image = np.ascontiguousarray(
             cv2.flip(frame.to_ndarray(format="bgr24"), 1),
-            dtype=np.uint8
+            dtype=np.uint8,
         )
 
-        mp_image = mp.Image(
-            image_format=mp.ImageFormat.SRGB,
-            data=cv2.cvtColor(image, cv2.COLOR_RGB2BGR)
-        )
+        try:
+            mp_image = mp.Image(
+                image_format=mp.ImageFormat.SRGB,
+                data=np.ascontiguousarray(cv2.cvtColor(image, cv2.COLOR_BGR2RGB)),
+            )
 
-        self._frame_timestamps_ms += 30
-        result = self._landmarker.detect_for_video(mp_image, self._frame_timestamps_ms)
+            self._frame_timestamps_ms += 30
+            result = self._landmarker.detect_for_video(mp_image, self._frame_timestamps_ms)
 
-        if result.pose_landmarks:
-            landmarks = result.pose_landmarks[0]
+            if result.pose_landmarks:
+                landmarks = result.pose_landmarks[0]
 
-            self._draw_skeleton(image, landmarks)
+                self._draw_skeleton(image, landmarks)
 
-            ex_type = self.get_exercise()
+                ex_type = self.get_exercise()
 
-            detector = self._detectors.get(ex_type)
+                detector = self._detectors.get(ex_type)
 
-            if detector:
-                metrics = detector.process(landmarks)
+                if detector:
+                    metrics = detector.process(landmarks)
 
-                metrics["pose_detected"] = True
+                    metrics["pose_detected"] = True
 
-                self._draw_overlays(image, metrics, ex_type)
+                    self._draw_overlays(image, metrics, ex_type)
 
-                self.set_latest_metrics(metrics)
-        else:
-            self._draw_no_pose_warnings(image)
-            
-            with self._lock:
-                if self._latest_metrics is not None:
-                    self._latest_metrics["pose_detected"] = False
-                else:
-                    self._latest_metrics = {"pose_detected": False}
+                    self.set_latest_metrics(metrics)
+            else:
+                self._draw_no_pose_warnings(image)
+
+                with self._lock:
+                    reps = self._latest_metrics.get("reps", 0) if self._latest_metrics else 0
+                    self._latest_metrics = {"reps": reps, "pose_detected": False}
+        except Exception as exc:
+            logging.getLogger(__name__).warning(f"Frame processing error: {exc}")
 
         return av.VideoFrame.from_ndarray(image, format="bgr24")
     
