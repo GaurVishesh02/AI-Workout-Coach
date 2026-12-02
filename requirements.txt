@@ -1,8 +1,9 @@
-streamlit
-streamlit-webrtc
+streamlit>=1.37.0
+streamlit-webrtc>=0.76.1
 opencv-python-headless
 mediapipe
 pandas
 groq
 gtts
 python-dotenv
+twilio

@@ -1,48 +1,248 @@
-import streamlit as st
-from dotenv import load_dotenv
+import json
+import logging
 import os
 import time
+import urllib.error
+import urllib.request
 import pandas as pd
-from services.auth.login_wall import render_login_wall
-from services.state.session_defaults import initial_session_defaults
-from services.config.workout_config import EXERCISE_OPTIONS, METRICS_FIELDS
-from services.ui.style_loader import load_css, inject_local_font, inject_webrtc_styles
-from services.persistence.exercise_repository import init_db
-from streamlit_webrtc import webrtc_streamer, WebRtcMode
-from services.vision.exercise_video_processor import VideoProcessorClass
-from services.tracking.metrics import sync_metrics_update
-from services.persistence.exercise_repository import get_users_exercises
+import streamlit as st
+from dotenv import load_dotenv
 from groq import Groq
+from streamlit_webrtc import WebRtcMode, webrtc_streamer
+from services.auth.login_wall import render_login_wall
 from services.coaching.llm import LLMCoach
 from services.coaching.tts import TextToSpeech
 from services.coaching.voice_pipeline import VoicePipeline, autoplay_audio
+from services.config.workout_config import EXERCISE_OPTIONS, METRICS_FIELDS
+from services.persistence.exercise_repository import get_users_exercises, init_db
+from services.state.session_defaults import initial_session_defaults
+from services.tracking.metrics import sync_metrics_update
+from services.ui.style_loader import inject_local_font, inject_webrtc_styles, load_css
+from services.vision.exercise_video_processor import VideoProcessorClass
 
 load_dotenv()
 
+_LOGGER = logging.getLogger(__name__)
+_ICE_CACHE_TTL_SECONDS = 2700  # Refresh 1-hour TURN credentials before expiry.
+_ICE_FAILURE_COOLDOWN_SECONDS = 60
+_DEFAULT_STUN_SERVERS = [
+    {"urls": ["stun:stun.l.google.com:19302", "stun:stun1.l.google.com:19302"]}
+]
 
-def _get_rtc_configuration():
-    # Mirror Streamlit secrets into env so streamlit-webrtc can detect HF_TOKEN / TWILIO_* automatically.
+
+def _sync_rtc_secrets_to_env():
+    """Mirror Streamlit secrets into os.environ when present."""
     try:
         if hasattr(st, "secrets"):
-            for env_key in ("HF_TOKEN", "TWILIO_ACCOUNT_SID", "TWILIO_AUTH_TOKEN", "TURN_URL", "TURN_USERNAME", "TURN_CREDENTIAL"):
-                if env_key in st.secrets and env_key not in os.environ:
-                    os.environ[env_key] = str(st.secrets[env_key])
+            secret_keys = (
+                "HF_TOKEN",
+                "TWILIO_ACCOUNT_SID",
+                "TWILIO_AUTH_TOKEN",
+                "CLOUDFLARE_TURN_KEY_ID",
+                "CLOUDFLARE_TURN_KEY_API_TOKEN",
+                "TURN_URL",
+                "TURN_USERNAME",
+                "TURN_CREDENTIAL",
+            )
+            for env_key in secret_keys:
+                if env_key in st.secrets and not os.environ.get(env_key):
+                    val = str(st.secrets[env_key]).strip()
+                    if val:
+                        os.environ[env_key] = val
     except Exception:
         pass
 
+
+@st.cache_data(ttl=_ICE_CACHE_TTL_SECONDS, show_spinner=False)
+def _fetch_hf_turn_servers(hf_token: str):
+    """Fetch short-lived Hugging Face TURN credentials with explicit timeout."""
+    req = urllib.request.Request(
+        "https://fastrtc-turn-server-login.hf.space/credentials",
+        headers={"X-HF-Access-Token": hf_token},
+    )
+    with urllib.request.urlopen(req, timeout=5) as response:
+        if response.status != 200:
+            raise ValueError(f"HF TURN endpoint returned HTTP {response.status}")
+        credentials = json.loads(response.read().decode("utf-8"))
+
+    turn_urls = credentials.pop(
+        "urls",
+        ["turn:gradio-turn.com:80", "turn:gradio-turn.com:80?transport=tcp"],
+    )
+    return [{"urls": turn_urls, **credentials}]
+
+
+@st.cache_data(ttl=_ICE_CACHE_TTL_SECONDS, show_spinner=False)
+def _fetch_twilio_ice_servers(twilio_sid: str, twilio_token: str):
+    """Fetch short-lived Twilio STUN/TURN ICE servers."""
+    from twilio.rest import Client
+
+    client = Client(twilio_sid, twilio_token)
+    token = client.tokens.create(ttl=3600)
+    return token.ice_servers
+
+
+@st.cache_data(ttl=_ICE_CACHE_TTL_SECONDS, show_spinner=False)
+def _fetch_cloudflare_ice_servers(key_id: str, api_token: str):
+    """Fetch short-lived Cloudflare Realtime TURN ICE servers."""
+    req = urllib.request.Request(
+        f"https://rtc.live.cloudflare.com/v1/turn/keys/{key_id}/credentials/generate-ice-servers",
+        data=json.dumps({"ttl": 3600}).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {api_token}",
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=5) as response:
+        if response.status not in (200, 201):
+            raise ValueError(f"Cloudflare TURN endpoint returned HTTP {response.status}")
+        payload = json.loads(response.read().decode("utf-8"))
+    return payload.get("iceServers", [])
+
+
+@st.cache_data(ttl=_ICE_FAILURE_COOLDOWN_SECONDS, show_spinner=False)
+def _probe_turn_provider(provider: str, key_a: str, key_b: str = ""):
+    """Attempt TURN credential fetch; cache errors briefly so reruns don't stall."""
+    try:
+        if provider == "cloudflare":
+            servers = _fetch_cloudflare_ice_servers(key_a, key_b)
+            return servers, None
+        if provider == "twilio":
+            servers = _fetch_twilio_ice_servers(key_a, key_b)
+            return servers, None
+        if provider == "hf":
+            servers = _fetch_hf_turn_servers(key_a)
+            return servers, None
+    except urllib.error.HTTPError as exc:
+        _LOGGER.warning("TURN provider %s HTTP error %s", provider, exc.code)
+        return None, f"{provider.upper()} TURN service returned HTTP {exc.code}."
+    except Exception as exc:
+        _LOGGER.warning("TURN provider %s failed: %s", provider, exc)
+        return None, f"{provider.upper()} TURN lookup failed: {exc}"
+    return None, None
+
+
+def _get_rtc_configuration():
+    """Return an explicit RTCConfiguration dict (avoiding None's un-expiring cache) and optional warning."""
+    _sync_rtc_secrets_to_env()
+
     turn_url = os.environ.get("TURN_URL", "").strip()
     if turn_url:
-        ice_servers = [{"urls": ["stun:stun.l.google.com:19302"]}]
-        turn_entry = {"urls": [turn_url]}
+        urls = [u.strip() for u in turn_url.split(",") if u.strip()]
+        turn_entry = {"urls": urls}
         if os.environ.get("TURN_USERNAME"):
             turn_entry["username"] = os.environ["TURN_USERNAME"]
         if os.environ.get("TURN_CREDENTIAL"):
             turn_entry["credential"] = os.environ["TURN_CREDENTIAL"]
-        ice_servers.append(turn_entry)
-        return {"iceServers": ice_servers}
+        return {"iceServers": [*_DEFAULT_STUN_SERVERS, turn_entry]}, None
 
-    # Returning None lets streamlit-webrtc use get_available_ice_servers() (HF_TOKEN / TWILIO_* / Google STUN).
-    return None
+    cf_key_id = os.environ.get("CLOUDFLARE_TURN_KEY_ID", "").strip()
+    cf_api_token = os.environ.get("CLOUDFLARE_TURN_KEY_API_TOKEN", "").strip()
+    if cf_key_id and cf_api_token:
+        servers, err = _probe_turn_provider("cloudflare", cf_key_id, cf_api_token)
+        if servers:
+            return {"iceServers": [*_DEFAULT_STUN_SERVERS, *servers]}, None
+        return {"iceServers": list(_DEFAULT_STUN_SERVERS)}, err
+
+    twilio_sid = os.environ.get("TWILIO_ACCOUNT_SID", "").strip()
+    twilio_token = os.environ.get("TWILIO_AUTH_TOKEN", "").strip()
+    if twilio_sid and twilio_token:
+        servers, err = _probe_turn_provider("twilio", twilio_sid, twilio_token)
+        if servers:
+            return {"iceServers": servers}, None
+        return {"iceServers": list(_DEFAULT_STUN_SERVERS)}, err
+
+    hf_token = os.environ.get("HF_TOKEN", "").strip()
+    if hf_token:
+        servers, err = _probe_turn_provider("hf", hf_token)
+        if servers:
+            return {"iceServers": [*servers, *_DEFAULT_STUN_SERVERS]}, None
+        return (
+            {"iceServers": list(_DEFAULT_STUN_SERVERS)},
+            f"Hugging Face TURN server is unavailable ({err}). Falling back to STUN only — cloud camera connections may fail until HF TURN recovers or Cloudflare/Twilio/custom TURN is configured.",
+        )
+
+    return {"iceServers": list(_DEFAULT_STUN_SERVERS)}, None
+
+
+@st.cache_resource
+def _ensure_db_initialized():
+    init_db()
+    return True
+
+
+def _render_sidebar_stats(sidebar_stats_slot):
+    """Render Progress and exercise-specific live metrics inside the sidebar placeholder."""
+    with sidebar_stats_slot.container():
+        st.divider()
+
+        exercise = st.session_state.get("exercise_type")
+        total_reps = st.session_state.get("reps")
+        current_set_reps = st.session_state.get("current_set_reps")
+        reps_per_set = st.session_state.get("reps_per_set")
+        sets_completed = st.session_state.get("sets_completed")
+        target_sets = st.session_state.get("target_sets")
+
+        st.subheader("Progress")
+        st.metric("Total Reps", f"{total_reps}")
+        st.metric("Current Set Reps", f"{current_set_reps} / {reps_per_set}")
+        st.metric("Sets Completed", f"{sets_completed} / {target_sets}")
+
+        st.divider()
+
+        if exercise == "Squats":
+            st.subheader("Squat Metrics")
+            st.metric("Knee Angle", f"{st.session_state.knee_angle}°")
+            st.metric("Back Angle", f"{st.session_state.back_angle}°")
+            st.metric("Depth Status", st.session_state.depth_status)
+        elif exercise == "Push-ups":
+            st.subheader("Push-up Metrics")
+            st.metric("Elbow Angle", f"{st.session_state.elbow_angle}°")
+            st.metric("Body Alignment", st.session_state.body_alignment)
+            st.metric("Hip Position", st.session_state.hip_status)
+        elif exercise == "Biceps Curls (Dumbbell)":
+            st.subheader("Curl Metrics")
+            st.metric("Elbow Angle", f"{st.session_state.elbow_angle}°")
+            st.metric("Shoulder Stability", st.session_state.shoulder_status)
+            st.metric("Swing Detection", st.session_state.swing_status)
+        elif exercise == "Shoulder Press":
+            st.subheader("Shoulder Press Metrics")
+            st.metric("Elbow Angle", f"{st.session_state.elbow_angle}°")
+            st.metric("Arm Extension", st.session_state.extension_status)
+            st.metric("Back Arch", st.session_state.back_arch_status)
+        elif exercise == "Lunges":
+            st.subheader("Lunge Metrics")
+            st.metric("Front Knee Angle", f"{st.session_state.front_knee_angle}°")
+            st.metric("Torso Angle", f"{st.session_state.torso_angle}°")
+            st.metric("Balance Status", st.session_state.balance_status)
+
+
+def _render_coach_outputs(audio_slot, feedback_slot):
+    if st.session_state.get("audio_to_play"):
+        autoplay_audio(st.session_state.audio_to_play, container=audio_slot)
+
+    if st.session_state.get("coach_feedback"):
+        feedback_slot.success(f"🤖 **Coach:** {st.session_state.coach_feedback}")
+
+
+@st.fragment(run_every=0.5)
+def _live_workout_fragment(sidebar_stats_slot, audio_slot, feedback_slot):
+    """Refresh workout metrics and coach feedback without rerunning the entire app."""
+    context = st.session_state.get("exercise-analysis")
+    if not context or not hasattr(context, "state") or not context.state.playing:
+        _render_sidebar_stats(sidebar_stats_slot)
+        _render_coach_outputs(audio_slot, feedback_slot)
+        return
+
+    prev_saved_sets = st.session_state.get("last_saved_sets_completed", 0)
+    sync_metrics_update(context)
+    _render_sidebar_stats(sidebar_stats_slot)
+    _render_coach_outputs(audio_slot, feedback_slot)
+
+    if st.session_state.get("last_saved_sets_completed", 0) > prev_saved_sets:
+        # Refresh Workout History table once when a set completes.
+        st.rerun()
 
 def main():
     st.set_page_config(
@@ -56,7 +256,7 @@ def main():
     inject_local_font(os.path.join(os.getcwd(), "static", "AdobeClean.otf"), "AdobeClean")
     st.markdown("<style>[data-testid='stAudio'] {display: none;}</style>", unsafe_allow_html=True)
 
-    init_db()
+    _ensure_db_initialized()
 
     if not render_login_wall():
         return 
@@ -153,53 +353,7 @@ def main():
 
                 st.rerun()
 
-        if workout_started:
-            st.divider()
-
-            exercise = st.session_state.get("exercise_type")
-            total_reps = st.session_state.get("reps")
-            current_set_reps = st.session_state.get("current_set_reps")
-            reps_per_set = st.session_state.get("reps_per_set")
-            sets_completed = st.session_state.get("sets_completed")
-            target_sets = st.session_state.get("target_sets")
-
-            st.subheader("Progress")
-
-            st.metric("Total Reps", f"{total_reps}")
-            st.metric("Current Set Reps", f"{current_set_reps} / {reps_per_set}")
-            st.metric("Sets Completed", f"{sets_completed} / {target_sets}")
-
-            st.divider()
-
-            if exercise == "Squats":
-                st.subheader("Squat Metrics")
-                st.metric("Knee Angle", f"{st.session_state.knee_angle}°")
-                st.metric("Back Angle", f"{st.session_state.back_angle}°")
-                st.metric("Depth Status", st.session_state.depth_status)
-
-            elif exercise == "Push-ups":
-                st.subheader("Push-up Metrics")
-                st.metric("Elbow Angle", f"{st.session_state.elbow_angle}°")
-                st.metric("Body Alignment", st.session_state.body_alignment)
-                st.metric("Hip Position", st.session_state.hip_status)
-
-            elif exercise == "Biceps Curls (Dumbbell)":
-                st.subheader("Curl Metrics")
-                st.metric("Elbow Angle", f"{st.session_state.elbow_angle}°")
-                st.metric("Shoulder Stability", st.session_state.shoulder_status)
-                st.metric("Swing Detection", st.session_state.swing_status)
-
-            elif exercise == "Shoulder Press":
-                st.subheader("Shoulder Press Metrics")
-                st.metric("Elbow Angle", f"{st.session_state.elbow_angle}°")
-                st.metric("Arm Extension", st.session_state.extension_status)
-                st.metric("Back Arch", st.session_state.back_arch_status)
-
-            elif exercise == "Lunges":
-                st.subheader("Lunge Metrics")
-                st.metric("Front Knee Angle", f"{st.session_state.front_knee_angle}°")
-                st.metric("Torso Angle", f"{st.session_state.torso_angle}°")
-                st.metric("Balance Status", st.session_state.balance_status)
+        sidebar_stats_slot = st.empty() if workout_started else None
 
     st.title("AI Real-time GYM Coach")
     st.markdown(
@@ -215,11 +369,7 @@ def main():
     feedback_slot = st.empty()
 
     if not workout_started:
-        if st.session_state.get("audio_to_play"):
-            autoplay_audio(st.session_state.audio_to_play, container=audio_slot)
-
-        if st.session_state.get("coach_feedback"):
-            feedback_slot.success(f"🤖 **Coach:** {st.session_state.coach_feedback}")
+        _render_coach_outputs(audio_slot, feedback_slot)
 
         st.markdown(
             """
@@ -242,11 +392,15 @@ def main():
             unsafe_allow_html=True,
         )
     else:
+        rtc_config, rtc_warning = _get_rtc_configuration()
+        if rtc_warning:
+            st.warning(rtc_warning)
+
         context = webrtc_streamer(
             key="exercise-analysis",
             mode=WebRtcMode.SENDRECV,
             video_processor_factory=VideoProcessorClass,
-            rtc_configuration=_get_rtc_configuration(),
+            rtc_configuration=rtc_config,
             media_stream_constraints={
                 "video": {"width": {"ideal": 640}, "height": {"ideal": 480}},
                 "audio": False,
@@ -254,18 +408,11 @@ def main():
             async_processing=True
         )
 
-        sync_metrics_update(context)
-
-        if st.session_state.get("audio_to_play"):
-            autoplay_audio(st.session_state.audio_to_play, container=audio_slot)
-
-        if st.session_state.get("coach_feedback"):
-            feedback_slot.success(f"🤖 **Coach:** {st.session_state.coach_feedback}")
-
         if context.state.playing:
-            time.sleep(0.25)
-            st.rerun()
+            _live_workout_fragment(sidebar_stats_slot, audio_slot, feedback_slot)
         else:
+            _render_sidebar_stats(sidebar_stats_slot)
+            _render_coach_outputs(audio_slot, feedback_slot)
             inject_webrtc_styles()
 
     st.divider()
