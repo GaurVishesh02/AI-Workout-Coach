@@ -20,6 +20,7 @@ data.db
 core/ml_models/pose_landmarker_full.task
 *.task
 !ml_models/pose_landmarker_full.task
+!ml_models/pose_landmarker_lite.task
 *.onnx
 *.h5
 

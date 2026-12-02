@@ -18,7 +18,7 @@ from services.persistence.exercise_repository import get_users_exercises, init_d
 from services.state.session_defaults import initial_session_defaults
 from services.tracking.metrics import sync_metrics_update
 from services.ui.style_loader import inject_local_font, inject_webrtc_styles, load_css
-from services.vision.exercise_video_processor import VideoProcessorClass
+from services.vision.exercise_video_processor import VideoProcessorClass, create_pose_landmarker
 
 load_dotenv()
 
@@ -30,29 +30,16 @@ _DEFAULT_STUN_SERVERS = [
 ]
 
 
-def _sync_rtc_secrets_to_env():
-    """Mirror Streamlit secrets into os.environ when present."""
+def _get_secret(key: str) -> str:
+    """Read a secret from Streamlit secrets first, then environment variables."""
     try:
-        if hasattr(st, "secrets"):
-            secret_keys = (
-                "HF_TOKEN",
-                "TWILIO_ACCOUNT_SID",
-                "TWILIO_AUTH_TOKEN",
-                "CLOUDFLARE_TURN_KEY_ID",
-                "CLOUDFLARE_TURN_KEY_API_TOKEN",
-                "METERED_DOMAIN",
-                "METERED_API_KEY",
-                "TURN_URL",
-                "TURN_USERNAME",
-                "TURN_CREDENTIAL",
-            )
-            for env_key in secret_keys:
-                if env_key in st.secrets and not os.environ.get(env_key):
-                    val = str(st.secrets[env_key]).strip()
-                    if val:
-                        os.environ[env_key] = val
+        if hasattr(st, "secrets") and key in st.secrets:
+            val = str(st.secrets[key]).strip()
+            if val:
+                return val
     except Exception:
         pass
+    return os.environ.get(key, "").strip()
 
 
 @st.cache_data(ttl=_ICE_CACHE_TTL_SECONDS, show_spinner=False)
@@ -146,61 +133,134 @@ def _probe_turn_provider(provider: str, key_a: str, key_b: str = ""):
     return None, None
 
 
-def _get_rtc_configuration():
-    """Return an explicit RTCConfiguration dict (avoiding None's un-expiring cache) and optional warning."""
-    _sync_rtc_secrets_to_env()
+def _prioritize_tcp_turn_for_server(ice_servers: list[dict]) -> list[dict]:
+    """Order TURN entries so aiortc picks TLS/TCP (443/80) instead of UDP first.
 
-    turn_url = os.environ.get("TURN_URL", "").strip()
+    aiortc only uses the first turn/turns entry in iceServers; cloud NATs and
+    firewalls frequently drop UDP TURN while allowing TCP/TLS on port 443.
+    """
+    expanded: list[tuple[int, dict]] = []
+    for entry in ice_servers:
+        urls = entry.get("urls", [])
+        url_list = [urls] if isinstance(urls, str) else list(urls)
+        for uri in url_list:
+            lower = uri.lower()
+            if lower.startswith("turns:") and "transport=tcp" in lower:
+                priority = 0
+            elif lower.startswith("turn:") and "transport=tcp" in lower:
+                priority = 1
+            elif lower.startswith(("turns:", "turn:")):
+                priority = 2
+            else:
+                priority = 3
+            new_entry = {**entry, "urls": uri}
+            expanded.append((priority, new_entry))
+
+    expanded.sort(key=lambda item: item[0])
+    return [item[1] for item in expanded]
+
+
+def _get_rtc_configurations():
+    """Return (frontend_config, server_config, provider_name, warning_msg)."""
+    turn_url = _get_secret("TURN_URL")
     if turn_url:
         urls = [u.strip() for u in turn_url.split(",") if u.strip()]
         turn_entry = {"urls": urls}
-        if os.environ.get("TURN_USERNAME"):
-            turn_entry["username"] = os.environ["TURN_USERNAME"]
-        if os.environ.get("TURN_CREDENTIAL"):
-            turn_entry["credential"] = os.environ["TURN_CREDENTIAL"]
-        return {"iceServers": [*_DEFAULT_STUN_SERVERS, turn_entry]}, None
+        turn_user = _get_secret("TURN_USERNAME")
+        turn_cred = _get_secret("TURN_CREDENTIAL")
+        if turn_user:
+            turn_entry["username"] = turn_user
+        if turn_cred:
+            turn_entry["credential"] = turn_cred
+        ice_servers = [*_DEFAULT_STUN_SERVERS, turn_entry]
+        return (
+            {"iceServers": ice_servers},
+            {"iceServers": _prioritize_tcp_turn_for_server(ice_servers)},
+            "Custom TURN",
+            None,
+        )
 
-    metered_domain = os.environ.get("METERED_DOMAIN", "").strip()
-    metered_api_key = os.environ.get("METERED_API_KEY", "").strip()
+    metered_domain = _get_secret("METERED_DOMAIN")
+    metered_api_key = _get_secret("METERED_API_KEY")
     if metered_domain and metered_api_key:
         servers, err = _probe_turn_provider("metered", metered_domain, metered_api_key)
         if servers:
-            return {"iceServers": servers}, None
-        return {"iceServers": list(_DEFAULT_STUN_SERVERS)}, err
+            return (
+                {"iceServers": servers},
+                {"iceServers": _prioritize_tcp_turn_for_server(servers)},
+                "Metered TURN",
+                None,
+            )
+        stun_cfg = {"iceServers": list(_DEFAULT_STUN_SERVERS)}
+        return stun_cfg, stun_cfg, "STUN only (Metered failed)", err
 
-    cf_key_id = os.environ.get("CLOUDFLARE_TURN_KEY_ID", "").strip()
-    cf_api_token = os.environ.get("CLOUDFLARE_TURN_KEY_API_TOKEN", "").strip()
+    cf_key_id = _get_secret("CLOUDFLARE_TURN_KEY_ID")
+    cf_api_token = _get_secret("CLOUDFLARE_TURN_KEY_API_TOKEN")
     if cf_key_id and cf_api_token:
         servers, err = _probe_turn_provider("cloudflare", cf_key_id, cf_api_token)
         if servers:
-            return {"iceServers": [*_DEFAULT_STUN_SERVERS, *servers]}, None
-        return {"iceServers": list(_DEFAULT_STUN_SERVERS)}, err
+            ice_servers = [*_DEFAULT_STUN_SERVERS, *servers]
+            return (
+                {"iceServers": ice_servers},
+                {"iceServers": _prioritize_tcp_turn_for_server(ice_servers)},
+                "Cloudflare TURN",
+                None,
+            )
+        stun_cfg = {"iceServers": list(_DEFAULT_STUN_SERVERS)}
+        return stun_cfg, stun_cfg, "STUN only (Cloudflare failed)", err
 
-    twilio_sid = os.environ.get("TWILIO_ACCOUNT_SID", "").strip()
-    twilio_token = os.environ.get("TWILIO_AUTH_TOKEN", "").strip()
+    twilio_sid = _get_secret("TWILIO_ACCOUNT_SID")
+    twilio_token = _get_secret("TWILIO_AUTH_TOKEN")
     if twilio_sid and twilio_token:
         servers, err = _probe_turn_provider("twilio", twilio_sid, twilio_token)
         if servers:
-            return {"iceServers": servers}, None
-        return {"iceServers": list(_DEFAULT_STUN_SERVERS)}, err
+            return (
+                {"iceServers": servers},
+                {"iceServers": _prioritize_tcp_turn_for_server(servers)},
+                "Twilio TURN",
+                None,
+            )
+        stun_cfg = {"iceServers": list(_DEFAULT_STUN_SERVERS)}
+        return stun_cfg, stun_cfg, "STUN only (Twilio failed)", err
 
-    hf_token = os.environ.get("HF_TOKEN", "").strip()
+    hf_token = _get_secret("HF_TOKEN")
     if hf_token:
         servers, err = _probe_turn_provider("hf", hf_token)
         if servers:
-            return {"iceServers": [*servers, *_DEFAULT_STUN_SERVERS]}, None
+            ice_servers = [*servers, *_DEFAULT_STUN_SERVERS]
+            return (
+                {"iceServers": ice_servers},
+                {"iceServers": _prioritize_tcp_turn_for_server(ice_servers)},
+                "Hugging Face TURN",
+                None,
+            )
+        stun_cfg = {"iceServers": list(_DEFAULT_STUN_SERVERS)}
         return (
-            {"iceServers": list(_DEFAULT_STUN_SERVERS)},
-            f"Hugging Face TURN server is unavailable ({err}). Falling back to STUN only — cloud camera connections may fail until HF TURN recovers or Cloudflare/Twilio/custom TURN is configured.",
+            stun_cfg,
+            stun_cfg,
+            "STUN only (HF unavailable)",
+            f"Hugging Face TURN server is unavailable ({err}). Falling back to STUN only — cloud camera connections may fail until HF TURN recovers or Metered/Twilio/custom TURN is configured.",
         )
 
-    return {"iceServers": list(_DEFAULT_STUN_SERVERS)}, None
+    stun_cfg = {"iceServers": list(_DEFAULT_STUN_SERVERS)}
+    return (
+        stun_cfg,
+        stun_cfg,
+        "STUN only (no TURN configured)",
+        "No TURN server credentials detected in Secrets. Cloud WebRTC requires TURN (e.g. METERED_DOMAIN + METERED_API_KEY).",
+    )
 
 
 @st.cache_resource
 def _ensure_db_initialized():
     init_db()
     return True
+
+
+@st.cache_resource(show_spinner=False)
+def _get_pose_landmarker():
+    """Load and cache the MediaPipe lite pose model once per server process."""
+    return create_pose_landmarker()
 
 
 def _render_sidebar_stats(sidebar_stats_slot):
@@ -423,15 +483,18 @@ def main():
             unsafe_allow_html=True,
         )
     else:
-        rtc_config, rtc_warning = _get_rtc_configuration()
+        frontend_rtc_cfg, server_rtc_cfg, rtc_provider, rtc_warning = _get_rtc_configurations()
         if rtc_warning:
             st.warning(rtc_warning)
+
+        pose_landmarker = _get_pose_landmarker()
 
         context = webrtc_streamer(
             key="exercise-analysis",
             mode=WebRtcMode.SENDRECV,
-            video_processor_factory=VideoProcessorClass,
-            rtc_configuration=rtc_config,
+            video_processor_factory=lambda: VideoProcessorClass(landmarker=pose_landmarker),
+            rtc_configuration=frontend_rtc_cfg,
+            server_rtc_configuration=server_rtc_cfg,
             media_stream_constraints={
                 "video": {"width": {"ideal": 640}, "height": {"ideal": 480}},
                 "audio": False,
@@ -445,6 +508,21 @@ def main():
             _render_sidebar_stats(sidebar_stats_slot)
             _render_coach_outputs(audio_slot, feedback_slot)
             inject_webrtc_styles()
+
+            with st.expander("Camera / WebRTC Diagnostics", expanded=False):
+                frontend_urls = [s.get("urls") for s in frontend_rtc_cfg.get("iceServers", [])]
+                server_urls = [s.get("urls") for s in server_rtc_cfg.get("iceServers", [])]
+                st.write(f"**ICE Provider:** {rtc_provider}")
+                st.write(f"**Frontend ICE URLs:** `{frontend_urls}`")
+                st.write(f"**Server ICE Priority:** `{server_urls[:3]}`")
+                st.caption("If using Brave, turn off Brave Shields for this site if camera negotiation stalls.")
+                if st.button("Refresh TURN Credentials", key="refresh_turn_btn"):
+                    _fetch_metered_ice_servers.clear()
+                    _fetch_cloudflare_ice_servers.clear()
+                    _fetch_twilio_ice_servers.clear()
+                    _fetch_hf_turn_servers.clear()
+                    _probe_turn_provider.clear()
+                    st.rerun()
 
     st.divider()
 

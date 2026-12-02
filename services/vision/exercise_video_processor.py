@@ -17,27 +17,42 @@ from detectors.lunges import LungesDetector
 from services.config.workout_config import POSE_CONNECTIONS
 
 
+class PoseLandmarkerRunner:
+    """Thread-safe stateless PoseLandmarker wrapper for sharing via @st.cache_resource."""
+
+    def __init__(self, model_path: str):
+        base_option = python.BaseOptions(model_asset_path=model_path)
+        options = vision.PoseLandmarkerOptions(
+            base_options=base_option,
+            running_mode=vision.RunningMode.IMAGE,
+            min_pose_detection_confidence=0.6,
+            min_pose_presence_confidence=0.6,
+            min_tracking_confidence=0.6,
+            output_segmentation_masks=False,
+        )
+        self._lock = threading.Lock()
+        self._landmarker = vision.PoseLandmarker.create_from_options(options)
+
+    def detect(self, mp_image):
+        with self._lock:
+            return self._landmarker.detect(mp_image)
+
+
+def create_pose_landmarker() -> PoseLandmarkerRunner:
+    """Load the lite MediaPipe pose model once (falling back to full if unavailable)."""
+    models_dir = Path(__file__).resolve().parent.parent.parent / "ml_models"
+    lite_path = models_dir / "pose_landmarker_lite.task"
+    full_path = models_dir / "pose_landmarker_full.task"
+    model_path = str(lite_path if lite_path.exists() else full_path)
+    return PoseLandmarkerRunner(model_path)
+
+
 class VideoProcessorClass(VideoProcessorBase):
-    def __init__(self):
+    def __init__(self, landmarker=None):
         self._lock = threading.Lock()
         self._latest_metrics = None
         self._exercise_type = "Squats"
-
-        model_path = str(
-            Path(__file__).resolve().parent.parent.parent / "ml_models" / "pose_landmarker_full.task"
-        )
-        base_option = python.BaseOptions(model_asset_path=model_path)
-
-        options = vision.PoseLandmarkerOptions(
-            base_options=base_option,
-            running_mode=vision.RunningMode.VIDEO,
-            min_pose_detection_confidence=0.7,
-            min_pose_presence_confidence=0.7,
-            min_tracking_confidence=0.7,
-            output_segmentation_masks=False
-        )
-
-        self._landmarker = vision.PoseLandmarker.create_from_options(options)
+        self._landmarker = landmarker if landmarker is not None else create_pose_landmarker()
 
         self._detectors = {
             "Squats": SquatDetector(),
@@ -46,8 +61,6 @@ class VideoProcessorClass(VideoProcessorBase):
             "Shoulder Press": ShoulderPressDetector(),
             "Lunges": LungesDetector(),
         }
-
-        self._frame_timestamps_ms = 0
     
     def set_latest_metrics(self, metrics):
         with self._lock:
@@ -209,8 +222,7 @@ class VideoProcessorClass(VideoProcessorBase):
                 data=np.ascontiguousarray(cv2.cvtColor(image, cv2.COLOR_BGR2RGB)),
             )
 
-            self._frame_timestamps_ms += 30
-            result = self._landmarker.detect_for_video(mp_image, self._frame_timestamps_ms)
+            result = self._landmarker.detect(mp_image)
 
             if result.pose_landmarks:
                 landmarks = result.pose_landmarks[0]
