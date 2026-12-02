@@ -40,6 +40,8 @@ def _sync_rtc_secrets_to_env():
                 "TWILIO_AUTH_TOKEN",
                 "CLOUDFLARE_TURN_KEY_ID",
                 "CLOUDFLARE_TURN_KEY_API_TOKEN",
+                "METERED_DOMAIN",
+                "METERED_API_KEY",
                 "TURN_URL",
                 "TURN_USERNAME",
                 "TURN_CREDENTIAL",
@@ -101,10 +103,31 @@ def _fetch_cloudflare_ice_servers(key_id: str, api_token: str):
     return payload.get("iceServers", [])
 
 
+@st.cache_data(ttl=_ICE_CACHE_TTL_SECONDS, show_spinner=False)
+def _fetch_metered_ice_servers(domain: str, api_key: str):
+    """Fetch Metered TURN/STUN ICE servers via domain + apiKey."""
+    clean_domain = domain.replace("https://", "").replace("http://", "").strip("/")
+    if "." not in clean_domain:
+        clean_domain = f"{clean_domain}.metered.live"
+    req = urllib.request.Request(
+        f"https://{clean_domain}/api/v1/turn/credentials?apiKey={api_key}"
+    )
+    with urllib.request.urlopen(req, timeout=5) as response:
+        if response.status != 200:
+            raise ValueError(f"Metered TURN endpoint returned HTTP {response.status}")
+        servers = json.loads(response.read().decode("utf-8"))
+    if not isinstance(servers, list) or not servers:
+        raise ValueError("Metered TURN endpoint returned empty iceServers")
+    return servers
+
+
 @st.cache_data(ttl=_ICE_FAILURE_COOLDOWN_SECONDS, show_spinner=False)
 def _probe_turn_provider(provider: str, key_a: str, key_b: str = ""):
     """Attempt TURN credential fetch; cache errors briefly so reruns don't stall."""
     try:
+        if provider == "metered":
+            servers = _fetch_metered_ice_servers(key_a, key_b)
+            return servers, None
         if provider == "cloudflare":
             servers = _fetch_cloudflare_ice_servers(key_a, key_b)
             return servers, None
@@ -136,6 +159,14 @@ def _get_rtc_configuration():
         if os.environ.get("TURN_CREDENTIAL"):
             turn_entry["credential"] = os.environ["TURN_CREDENTIAL"]
         return {"iceServers": [*_DEFAULT_STUN_SERVERS, turn_entry]}, None
+
+    metered_domain = os.environ.get("METERED_DOMAIN", "").strip()
+    metered_api_key = os.environ.get("METERED_API_KEY", "").strip()
+    if metered_domain and metered_api_key:
+        servers, err = _probe_turn_provider("metered", metered_domain, metered_api_key)
+        if servers:
+            return {"iceServers": servers}, None
+        return {"iceServers": list(_DEFAULT_STUN_SERVERS)}, err
 
     cf_key_id = os.environ.get("CLOUDFLARE_TURN_KEY_ID", "").strip()
     cf_api_token = os.environ.get("CLOUDFLARE_TURN_KEY_API_TOKEN", "").strip()
